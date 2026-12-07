@@ -50,11 +50,18 @@ jobs:
         with:
           php-version: '8.1'
           extensions: mbstring, sockets, pdo_pgsql
-          tools: phpstan
+          tools: composer
           coverage: none
 
       - name: Install dependencies
         run: composer install --no-progress --prefer-dist
+
+      - name: Install PHPStan (isolated)
+        run: composer require --dev --no-interaction --no-progress --working-dir="$(mktemp -d)" phpstan/phpstan:^1.12
+
+      # если опять прилетит страница вместо бинарника - упадём
+      - name: Verify PHPStan binary
+        run: php vendor/bin/phpstan --version
 
       - name: Determine strictness level
         id: vars
@@ -72,12 +79,13 @@ jobs:
         id: phpstan
         continue-on-error: ${{ fromJSON(steps.vars.outputs.continue_on_error) }}
         run: |
-          phpstan analyse core modules \
+          php vendor/bin/phpstan analyse core modules \
             --level=${{ steps.vars.outputs.level }} \
             --no-progress \
+            --memory-limit=1G \
             --error-format=github
 
-      - name: Show friendly message on failure (non‑strict)
+      - name: Show friendly message on failure (non-strict)
         if: |
           steps.vars.outputs.continue_on_error == 'true' &&
           steps.phpstan.outcome == 'failure'
@@ -87,6 +95,7 @@ jobs:
 
       - name: Show friendly message on failure (strict)
         if: |
+          always() &&
           steps.vars.outputs.continue_on_error == 'false' &&
           steps.phpstan.outcome == 'failure'
         run: |
@@ -145,9 +154,7 @@ jobs:
       CRITICAL_WORKER_SOFT_MEMORY_LIMIT_MIB: '192'
       CRITICAL_WORKER_SHUTDOWN_TIMEOUT_SECONDS: '10'
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
-
+      - uses: actions/checkout@v3
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
@@ -178,6 +185,7 @@ jobs:
           php -r 'require "vendor/autoload.php"; require "vendor/yiisoft/yii2/Yii.php"; try { tests\fixtures\platform\PlatformTestEnvironment::preflight(); } catch (Throwable) { fwrite(STDERR, "test_environment_unavailable\n"); exit(1); }'
           php tests/bin/yii migrate/up --interactive=0
           composer test -- --no-colors
+
   deploy:
     runs-on: ubuntu-latest
     needs: [linter, unclestan, tests]
@@ -188,9 +196,7 @@ jobs:
       needs.unclestan.result == 'success' &&
       (needs.tests.result == 'success' || needs.tests.result == 'skipped')
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
-
+      - uses: actions/checkout@v3
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
