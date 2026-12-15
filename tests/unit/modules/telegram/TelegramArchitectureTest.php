@@ -23,6 +23,7 @@ final class TelegramArchitectureTest extends Unit
         $violations = [
             ...$this->violations($root . '/modules/telegram/application', [
                 'yii\\', 'modules\\telegram\\infrastructure\\', 'modules\\telegram\\presentation\\',
+                'GuzzleHttp\\', 'Psr\\Http\\',
             ]),
             ...$this->violations($root . '/core', ['modules\\telegram\\']),
             ...$this->violations($root . '/modules/telegram/infrastructure/mapper', [
@@ -54,6 +55,16 @@ final class TelegramArchitectureTest extends Unit
             dirname(__DIR__, 4) . '/modules/telegram/presentation/keyboard',
             ['yii\\', 'modules\\telegram\\infrastructure\\'],
         ));
+    }
+
+    public function testHttpInfrastructureHasNoFrameworkDatabaseOrOtherModuleDependencies(): void
+    {
+        $root = dirname(__DIR__, 4) . '/modules/telegram/infrastructure';
+        $forbidden = ['Yii', 'ActiveRecord', 'PDO', 'pg_', 'core\\', 'modules\\users\\', 'modules\\platform\\'];
+        self::assertSame([], [
+            ...$this->violations($root . '/http', $forbidden),
+            ...$this->violations($root . '/config', $forbidden, ['TelegramHttpConfig.php']),
+        ]);
     }
 
     /**
@@ -88,6 +99,13 @@ final class TelegramArchitectureTest extends Unit
                     && str_ends_with($directory, '/application')) {
                     $violations[] = $file->getFilename() . ': ' . $token[1];
                 }
+                if (in_array($token[0], [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE], true)) {
+                    foreach ($prefixes as $prefix) {
+                        if (str_starts_with(strtolower(ltrim($token[1], '\\')), strtolower($prefix))) {
+                            $violations[] = $file->getFilename() . ': ' . $token[1];
+                        }
+                    }
+                }
                 if (!in_array($token[0], [T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE], true)) {
                     continue;
                 }
@@ -95,11 +113,6 @@ final class TelegramArchitectureTest extends Unit
                 if ($isDomain && !str_starts_with($name, 'modules\\telegram\\domain\\')
                     && !in_array($name, ['dateinterval', 'datetimeimmutable', 'domainexception'], true)) {
                     $violations[] = $file->getFilename() . ': ' . $token[1];
-                }
-                foreach ($prefixes as $prefix) {
-                    if (str_starts_with(strtolower(ltrim($token[1], '\\')), strtolower($prefix))) {
-                        $violations[] = $file->getFilename() . ': ' . $token[1];
-                    }
                 }
             }
         }
