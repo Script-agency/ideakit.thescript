@@ -25,6 +25,18 @@ final class TelegramArchitectureTest extends Unit
                 'yii\\', 'modules\\telegram\\infrastructure\\', 'modules\\telegram\\presentation\\',
                 'GuzzleHttp\\', 'Psr\\Http\\',
             ]),
+            ...$this->violations($root . '/modules/telegram/application/dto', [
+                'core\\', 'modules\\users\\', 'modules\\platform\\',
+            ], [
+                'SendTelegramMessage.php', 'AnswerTelegramCallback.php', 'TelegramReplyMarkup.php',
+                'TelegramMessageSendResult.php', 'TelegramCallbackAnswerResult.php',
+            ]),
+            ...$this->violations($root . '/modules/telegram/application/port', [
+                'core\\', 'modules\\users\\', 'modules\\platform\\',
+            ], ['ITelegramBotApi.php']),
+            ...$this->violations($root . '/modules/telegram/application/enum', [
+                'core\\', 'modules\\users\\', 'modules\\platform\\',
+            ], ['TelegramApiOutcome.php', 'TelegramApiFailureReason.php']),
             ...$this->violations($root . '/core', ['modules\\telegram\\']),
             ...$this->violations($root . '/modules/telegram/infrastructure/mapper', [
                 'modules\\users\\', 'core\\', 'modules\\platform\\',
@@ -63,7 +75,14 @@ final class TelegramArchitectureTest extends Unit
         $forbidden = ['Yii', 'ActiveRecord', 'PDO', 'pg_', 'core\\', 'modules\\users\\', 'modules\\platform\\'];
         self::assertSame([], [
             ...$this->violations($root . '/http', $forbidden),
-            ...$this->violations($root . '/config', $forbidden, ['TelegramHttpConfig.php']),
+            ...$this->violations($root . '/api', [
+                ...$forbidden, 'modules\\telegram\\infrastructure\\db\\',
+                'modules\\telegram\\infrastructure\\repository\\', 'modules\\telegram\\domain\\',
+                'modules\\telegram\\application\\port\\ITelegramBotSessionRepository',
+            ]),
+            ...$this->violations($root . '/config', $forbidden, [
+                'TelegramHttpConfig.php', 'TelegramBotApiConfig.php', 'InvalidTelegramBotApiConfigException.php',
+            ]),
         ]);
     }
 

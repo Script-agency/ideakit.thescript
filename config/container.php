@@ -554,3 +554,6 @@ $configureTelegramContent($container);
 
 $configureTelegramHttp = require __DIR__ . '/telegram_http.php';
 $configureTelegramHttp($container);
+
+$configureTelegramApi = require __DIR__ . '/telegram_api.php';
+$configureTelegramApi($container);
