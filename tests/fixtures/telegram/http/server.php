@@ -75,7 +75,31 @@ function serveConnection($connection, array &$stats, int $port): void
         $extra = '';
         $framing = 'length';
         $keepAlive = $scenario === 'prime';
-        if (in_array($scenario, ['status400', 'status417', 'status429', 'status500'], true)) {
+        if (in_array($scenario, ['bot123:synthetic_api', 'bot123:synthetic_malformed', 'bot123:synthetic_drop'], true)) {
+            if (!str_starts_with($request[0], 'POST ') || ($headers['content-type'] ?? '') !== 'application/json') {
+                throw new RuntimeException('local_api_fixture_request_invalid');
+            }
+            $parameters = json_decode($body, true, 16, JSON_THROW_ON_ERROR);
+            if (!is_array($parameters)) {
+                throw new RuntimeException('local_api_fixture_request_invalid');
+            }
+            $extra = "Content-Type: application/json\r\n";
+            $payload = match ($request[2] ?? '') {
+                'sendMessage' => ($parameters['chat_id'] ?? null) === '123' && ($parameters['parse_mode'] ?? null) === 'HTML'
+                    ? '{"ok":true,"result":{"message_id":17,"chat":{"id":123}}}'
+                    : throw new RuntimeException('local_api_fixture_request_invalid'),
+                'answerCallbackQuery' => ($parameters['callback_query_id'] ?? null) === 'synthetic-callback'
+                    && ($parameters['show_alert'] ?? null) === false && ($parameters['cache_time'] ?? null) === 0
+                    ? '{"ok":true,"result":true}' : throw new RuntimeException('local_api_fixture_request_invalid'),
+                default => throw new RuntimeException('local_api_fixture_method_invalid'),
+            };
+            if ($scenario === 'bot123:synthetic_drop') {
+                return;
+            }
+            if ($scenario === 'bot123:synthetic_malformed') {
+                $payload = '{"ok":';
+            }
+        } elseif (in_array($scenario, ['status400', 'status417', 'status429', 'status500'], true)) {
             $status = (int) substr($scenario, 6);
             $payload = 'status-' . $status;
             $extra = "Retry-After: 120\r\n";
