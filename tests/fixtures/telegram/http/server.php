@@ -75,7 +75,11 @@ function serveConnection($connection, array &$stats, int $port): void
         $extra = '';
         $framing = 'length';
         $keepAlive = $scenario === 'prime';
-        if (in_array($scenario, ['bot123:synthetic_api', 'bot123:synthetic_malformed', 'bot123:synthetic_drop'], true)) {
+        if (in_array($scenario, [
+            'bot123:synthetic_api', 'bot123:synthetic_malformed', 'bot123:synthetic_drop',
+            'bot123:synthetic_rate', 'bot123:synthetic_blocked', 'bot123:synthetic_deactivated',
+            'bot123:synthetic_expired', 'bot123:synthetic_server',
+        ], true)) {
             if (!str_starts_with($request[0], 'POST ') || ($headers['content-type'] ?? '') !== 'application/json') {
                 throw new RuntimeException('local_api_fixture_request_invalid');
             }
@@ -99,6 +103,14 @@ function serveConnection($connection, array &$stats, int $port): void
             if ($scenario === 'bot123:synthetic_malformed') {
                 $payload = '{"ok":';
             }
+            [$status, $payload] = match ($scenario) {
+                'bot123:synthetic_rate' => [429, '{"ok":false,"error_code":429,"parameters":{"retry_after":120}}'],
+                'bot123:synthetic_blocked' => [403, '{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}'],
+                'bot123:synthetic_deactivated' => [403, '{"ok":false,"error_code":403,"description":"Forbidden: user is deactivated"}'],
+                'bot123:synthetic_expired' => [400, '{"ok":false,"error_code":400,"description":"Bad Request: query is too old and response timeout expired or query ID is invalid"}'],
+                'bot123:synthetic_server' => [500, '{"ok":false,"error_code":500,"description":"synthetic server failure"}'],
+                default => [$status, $payload],
+            };
         } elseif (in_array($scenario, ['status400', 'status417', 'status429', 'status500'], true)) {
             $status = (int) substr($scenario, 6);
             $payload = 'status-' . $status;
