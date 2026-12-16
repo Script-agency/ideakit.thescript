@@ -78,7 +78,7 @@ function serveConnection($connection, array &$stats, int $port): void
         if (in_array($scenario, [
             'bot123:synthetic_api', 'bot123:synthetic_malformed', 'bot123:synthetic_drop',
             'bot123:synthetic_rate', 'bot123:synthetic_blocked', 'bot123:synthetic_deactivated',
-            'bot123:synthetic_expired', 'bot123:synthetic_server',
+            'bot123:synthetic_expired', 'bot123:synthetic_server', 'bot123:synthetic_timeout',
         ], true)) {
             if (!str_starts_with($request[0], 'POST ') || ($headers['content-type'] ?? '') !== 'application/json') {
                 throw new RuntimeException('local_api_fixture_request_invalid');
@@ -111,6 +111,9 @@ function serveConnection($connection, array &$stats, int $port): void
                 'bot123:synthetic_server' => [500, '{"ok":false,"error_code":500,"description":"synthetic server failure"}'],
                 default => [$status, $payload],
             };
+            if ($scenario === 'bot123:synthetic_timeout') {
+                $scenario = 'trickle';
+            }
         } elseif (in_array($scenario, ['status400', 'status417', 'status429', 'status500'], true)) {
             $status = (int) substr($scenario, 6);
             $payload = 'status-' . $status;

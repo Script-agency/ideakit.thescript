@@ -87,10 +87,47 @@ final class TelegramBotApiAdapterTest extends Unit
         yield 'server-failure' => ['123:synthetic_server', false, TelegramApiOutcome::UNKNOWN, TelegramApiFailureReason::SERVER_FAILURE, null];
     }
 
-    private function adapter(string $token): TelegramBotApiAdapter
+    /** @dataProvider timeoutOperations */
+    public function testTimeoutIsUnknownWithoutRepeatingPost(bool $callback): void
+    {
+        $defaults = TelegramHttpConfig::defaults();
+        $http = new TelegramHttpConfig(
+            connectTimeoutMs: 300,
+            totalTimeoutMs: 1500,
+            lowSpeedTimeSeconds: 1,
+            lowSpeedLimitBytesPerSecond: 1,
+            maxRequestBodyBytes: $defaults->maxRequestBodyBytes,
+            maxResponseBodyBytes: $defaults->maxResponseBodyBytes,
+        );
+        $api = $this->adapter('123:synthetic_timeout', $http);
+        $started = hrtime(true);
+        $receipt = $callback
+            ? $api->answerCallbackQuery(new AnswerTelegramCallback('test-bot', 'synthetic-callback'))
+            : $api->sendMessage(new SendTelegramMessage('test-bot', '123', 'synthetic-text'));
+        $elapsed = (hrtime(true) - $started) / 1e9;
+
+        self::assertSame(TelegramApiOutcome::UNKNOWN, $receipt->outcome);
+        self::assertSame(TelegramApiFailureReason::TRANSPORT_FAILURE, $receipt->reason);
+        self::assertNull($receipt->retryAfterSeconds);
+        if ($receipt instanceof TelegramMessageSendResult) {
+            self::assertNull($receipt->messageId);
+        }
+        self::assertGreaterThanOrEqual(1.0, $elapsed, 'api_timeout_finished_too_early');
+        self::assertLessThan(2.5, $elapsed, 'api_timeout_exceeded_budget');
+        self::assertSame(1, $this->server?->snapshot()['requests']);
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function timeoutOperations(): iterable
+    {
+        yield 'message' => [false];
+        yield 'callback' => [true];
+    }
+
+    private function adapter(string $token, ?TelegramHttpConfig $http = null): TelegramBotApiAdapter
     {
         $this->server = new LocalHttpServer();
-        $http = TelegramHttpConfig::defaults();
+        $http ??= TelegramHttpConfig::defaults();
         $psr17 = new HttpFactory();
         $origin = $psr17->createUri($this->server->origin());
 
