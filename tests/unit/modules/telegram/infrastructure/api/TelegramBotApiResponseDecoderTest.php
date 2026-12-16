@@ -8,6 +8,7 @@ use Codeception\Test\Unit;
 use GuzzleHttp\Psr7\HttpFactory;
 use InvalidArgumentException;
 use modules\telegram\application\dto\SendTelegramMessage;
+use modules\telegram\application\dto\TelegramMessageSendResult;
 use modules\telegram\application\enum\TelegramApiFailureReason;
 use modules\telegram\application\enum\TelegramApiOutcome;
 use modules\telegram\infrastructure\api\TelegramBotApiResponseDecoder;
@@ -128,27 +129,109 @@ final class TelegramBotApiResponseDecoderTest extends Unit
         yield 'invalid-description' => ['{"ok":false,"error_code":400,"description":[]}'];
     }
 
-    /** @dataProvider refusals */
-    public function testRefusalIsUnknownWithoutProviderDetails(int $status, string $json): void
-    {
-        $response = $this->response($json, $status);
-        try {
-            $receipt = $this->decoder()->answerCallbackQuery($response);
-            self::assertSame(TelegramApiOutcome::UNKNOWN, $receipt->outcome);
-            self::assertSame(TelegramApiFailureReason::RESPONSE_NOT_CONFIRMED, $receipt->reason);
-            self::assertNull($receipt->retryAfterSeconds);
-            self::assertStringNotContainsString('private-marker', json_encode($receipt, JSON_THROW_ON_ERROR));
-        } finally {
-            $response->getBody()->close();
+    /** @dataProvider commonFailures */
+    public function testCommonFailurePolicy(
+        int $status,
+        string $json,
+        TelegramApiOutcome $outcome,
+        string $reason,
+        ?int $delay,
+    ): void {
+        foreach ([false, true] as $callback) {
+            $response = $this->response($json, $status);
+            try {
+                $receipt = $callback
+                    ? $this->decoder()->answerCallbackQuery($response)
+                    : $this->decoder()->sendMessage($response, new SendTelegramMessage('test-bot', '123', 'text'));
+                self::assertSame($outcome, $receipt->outcome);
+                self::assertSame($reason, $receipt->reason?->value);
+                self::assertSame($delay, $receipt->retryAfterSeconds);
+                if ($receipt instanceof TelegramMessageSendResult) {
+                    self::assertNull($receipt->messageId);
+                }
+                self::assertStringNotContainsString('private-marker', json_encode($receipt, JSON_THROW_ON_ERROR));
+            } finally {
+                $response->getBody()->close();
+            }
         }
     }
 
-    /** @return iterable<string, array{int, string}> */
-    public static function refusals(): iterable
+    /** @return iterable<string, array{int, string, TelegramApiOutcome, string, ?int}> */
+    public static function commonFailures(): iterable
     {
-        yield 'valid-api-refusal' => [200, '{"ok":false,"error_code":429,"description":"private-marker","parameters":{"retry_after":120}}'];
+        foreach ([400 => 'request_rejected', 401 => 'authentication_rejected', 403 => 'access_denied',
+            404 => 'endpoint_not_found', 500 => 'server_failure', 599 => 'server_failure',
+            409 => 'response_not_confirmed', 422 => 'response_not_confirmed',
+        ] as $status => $reason) {
+            yield 'code-' . $status => [$status, '{"ok":false,"error_code":' . $status . ',"description":"private-marker"}',
+                $status < 405 ? TelegramApiOutcome::PERMANENT : TelegramApiOutcome::UNKNOWN, $reason, null];
+        }
+        yield 'rate-without-parameters' => [429, '{"ok":false,"error_code":429}', TelegramApiOutcome::RETRYABLE, 'rate_limited', null];
+        yield 'rate-empty-parameters' => [429, '{"ok":false,"error_code":429,"parameters":{}}', TelegramApiOutcome::RETRYABLE, 'rate_limited', null];
+        foreach ([1, 120, PHP_INT_MAX] as $delay) {
+            yield 'rate-delay-' . $delay => [429, '{"ok":false,"error_code":429,"parameters":{"retry_after":' . $delay . '}}',
+                TelegramApiOutcome::RETRYABLE, 'rate_limited', $delay];
+        }
+        foreach (['null', '0', '-1', '"120"', 'true', '1.5', '1e2', '9223372036854775808'] as $index => $delay) {
+            yield 'invalid-delay-' . $index => [429, '{"ok":false,"error_code":429,"parameters":{"retry_after":' . $delay . '}}',
+                TelegramApiOutcome::UNKNOWN, 'invalid_response', null];
+        }
+        foreach (['[]', 'null', '"private-marker"'] as $index => $parameters) {
+            yield 'invalid-parameters-' . $index => [429, '{"ok":false,"error_code":429,"parameters":' . $parameters . '}',
+                TelegramApiOutcome::UNKNOWN, 'invalid_response', null];
+        }
+        yield 'delay-on-other-code' => [400, '{"ok":false,"error_code":400,"parameters":{"retry_after":120}}',
+            TelegramApiOutcome::UNKNOWN, 'invalid_response', null];
+        yield 'valid-api-refusal' => [200, '{"ok":false,"error_code":429,"description":"private-marker","parameters":{"retry_after":120}}',
+            TelegramApiOutcome::UNKNOWN, 'response_not_confirmed', null];
+        yield 'http-json-mismatch' => [403, '{"ok":false,"error_code":429}', TelegramApiOutcome::UNKNOWN, 'response_not_confirmed', null];
+        yield 'malformed-json-on-error' => [429, '{"ok":', TelegramApiOutcome::UNKNOWN, 'invalid_response', null];
+        yield 'invalid-error-code' => [429, '{"ok":false,"error_code":"429"}', TelegramApiOutcome::UNKNOWN, 'invalid_response', null];
+        yield 'invalid-description-on-error' => [500, '{"ok":false,"error_code":500,"description":[]}', TelegramApiOutcome::UNKNOWN, 'invalid_response', null];
+        yield 'structure-before-status' => [403, '{"ok":false,"error_code":429,"result":true}', TelegramApiOutcome::UNKNOWN, 'invalid_response', null];
         foreach ([302, 400, 401, 403, 429, 500] as $status) {
-            yield 'http-' . $status => [$status, '{"ok":true,"result":true}'];
+            yield 'success-on-error-' . $status => [$status, '{"ok":true,"result":true}', TelegramApiOutcome::UNKNOWN, 'response_not_confirmed', null];
+        }
+    }
+
+    public function testHttpRetryAfterDoesNotReplaceVerifiedTelegramParameters(): void
+    {
+        foreach ([['not-json', TelegramApiOutcome::UNKNOWN, 'invalid_response'],
+            ['{"ok":false,"error_code":429}', TelegramApiOutcome::RETRYABLE, 'rate_limited'],
+        ] as [$json, $outcome, $reason]) {
+            $response = $this->response($json, 429)->withHeader('Retry-After', '120');
+            try {
+                $receipt = $this->decoder()->answerCallbackQuery($response);
+                self::assertSame($outcome, $receipt->outcome);
+                self::assertSame($reason, $receipt->reason?->value);
+                self::assertNull($receipt->retryAfterSeconds);
+            } finally {
+                $response->getBody()->close();
+            }
+        }
+    }
+
+    public function testNonSeekableErrorBodyIsConsumedOnceWithoutRewind(): void
+    {
+        $body = $this->createMock(StreamInterface::class);
+        $body->method('isReadable')->willReturn(true);
+        $body->method('isSeekable')->willReturn(false);
+        $body->method('eof')->willReturn(true);
+        $body->expects(self::exactly(2))->method('read')->willReturnOnConsecutiveCalls(
+            '{"ok":false,"error_code":429,"parameters":{"retry_after":120}}',
+            '',
+        );
+        $body->expects(self::never())->method('rewind');
+        $body->expects(self::never())->method('seek');
+        $body->expects(self::never())->method('getContents');
+        $response = $this->response('', 429)->withBody($body);
+        try {
+            $receipt = $this->decoder()->answerCallbackQuery($response);
+            self::assertSame(TelegramApiOutcome::RETRYABLE, $receipt->outcome);
+            self::assertSame('rate_limited', $receipt->reason?->value);
+            self::assertSame(120, $receipt->retryAfterSeconds);
+        } finally {
+            $body->close();
         }
     }
 
@@ -158,11 +241,13 @@ final class TelegramBotApiResponseDecoderTest extends Unit
      */
     public function testUnsupportedHeadersCannotConfirmDelivery(string $name, string|array $value): void
     {
-        $response = $this->response('{"ok":true,"result":true}')->withHeader($name, $value);
-        try {
-            self::assertSame(TelegramApiFailureReason::INVALID_RESPONSE, $this->decoder()->answerCallbackQuery($response)->reason);
-        } finally {
-            $response->getBody()->close();
+        foreach ([200, 429] as $status) {
+            $response = $this->response('{"ok":true,"result":true}', $status)->withHeader($name, $value);
+            try {
+                self::assertSame(TelegramApiFailureReason::INVALID_RESPONSE, $this->decoder()->answerCallbackQuery($response)->reason);
+            } finally {
+                $response->getBody()->close();
+            }
         }
     }
 
@@ -179,15 +264,18 @@ final class TelegramBotApiResponseDecoderTest extends Unit
 
     public function testFullBodyBudgetAndAllowedJsonCharset(): void
     {
-        $json = '{"ok":true,"result":true}';
-        $response = $this->response($json)->withHeader('Content-Type', 'Application/JSON; charset="UTF-8"')
-            ->withHeader('Content-Encoding', 'identity')->withHeader('Content-Length', (string) strlen($json));
-        try {
-            self::assertSame(TelegramApiOutcome::DELIVERED, (new TelegramBotApiResponseDecoder(strlen($json)))->answerCallbackQuery($response)->outcome);
-            $response->getBody()->rewind();
-            self::assertSame(TelegramApiFailureReason::INVALID_RESPONSE, (new TelegramBotApiResponseDecoder(strlen($json) - 1))->answerCallbackQuery($response)->reason);
-        } finally {
-            $response->getBody()->close();
+        foreach ([['{"ok":true,"result":true}', 200, TelegramApiOutcome::DELIVERED],
+            ['{"ok":false,"error_code":429}', 429, TelegramApiOutcome::RETRYABLE],
+        ] as [$json, $status, $outcome]) {
+            $response = $this->response($json, $status)->withHeader('Content-Type', 'Application/JSON; charset="UTF-8"')
+                ->withHeader('Content-Encoding', 'identity')->withHeader('Content-Length', (string) strlen($json));
+            try {
+                self::assertSame($outcome, (new TelegramBotApiResponseDecoder(strlen($json)))->answerCallbackQuery($response)->outcome);
+                $response->getBody()->rewind();
+                self::assertSame(TelegramApiFailureReason::INVALID_RESPONSE, (new TelegramBotApiResponseDecoder(strlen($json) - 1))->answerCallbackQuery($response)->reason);
+            } finally {
+                $response->getBody()->close();
+            }
         }
     }
 

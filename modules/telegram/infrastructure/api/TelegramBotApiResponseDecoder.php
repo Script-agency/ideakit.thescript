@@ -30,6 +30,9 @@ final class TelegramBotApiResponseDecoder
         if ($envelope instanceof TelegramApiFailureReason) {
             return TelegramMessageSendResult::unknown($envelope);
         }
+        if (!$envelope->ok) {
+            return $this->messageFailure($envelope);
+        }
         $result = $envelope->result ?? null;
         if (!$result instanceof stdClass || !is_int($result->message_id ?? null) || $result->message_id < 1
             || !($result->chat ?? null) instanceof stdClass || !is_int($result->chat->id ?? null)
@@ -46,6 +49,9 @@ final class TelegramBotApiResponseDecoder
         if ($envelope instanceof TelegramApiFailureReason) {
             return TelegramCallbackAnswerResult::unknown($envelope);
         }
+        if (!$envelope->ok) {
+            return $this->callbackFailure($envelope);
+        }
 
         return ($envelope->result ?? null) === true
             ? TelegramCallbackAnswerResult::delivered()
@@ -54,9 +60,6 @@ final class TelegramBotApiResponseDecoder
 
     private function decode(ResponseInterface $response): stdClass|TelegramApiFailureReason
     {
-        if ($response->getStatusCode() < 200 || $response->getStatusCode() >= 300) {
-            return TelegramApiFailureReason::RESPONSE_NOT_CONFIRMED;
-        }
         if (!$this->hasJsonHeaders($response)) {
             return TelegramApiFailureReason::INVALID_RESPONSE;
         }
@@ -74,14 +77,75 @@ final class TelegramBotApiResponseDecoder
             || (property_exists($envelope, 'parameters') && !$envelope->parameters instanceof stdClass)) {
             return TelegramApiFailureReason::INVALID_RESPONSE;
         }
+        $status = $response->getStatusCode();
         if ($envelope->ok) {
-            return property_exists($envelope, 'error_code') || property_exists($envelope, 'parameters')
-                ? TelegramApiFailureReason::INVALID_RESPONSE : $envelope;
+            if (property_exists($envelope, 'error_code') || property_exists($envelope, 'parameters')) {
+                return TelegramApiFailureReason::INVALID_RESPONSE;
+            }
+
+            return $status >= 200 && $status < 300 ? $envelope : TelegramApiFailureReason::RESPONSE_NOT_CONFIRMED;
+        }
+        if (!is_int($envelope->error_code ?? null) || $envelope->error_code < 1
+            || property_exists($envelope, 'result')) {
+            return TelegramApiFailureReason::INVALID_RESPONSE;
+        }
+        if (property_exists($envelope, 'parameters') && property_exists($envelope->parameters, 'retry_after')) {
+            $delay = $envelope->parameters->retry_after;
+            if ($envelope->error_code !== 429 || !is_int($delay) || $delay < 1) {
+                return TelegramApiFailureReason::INVALID_RESPONSE;
+            }
         }
 
-        return is_int($envelope->error_code ?? null) && $envelope->error_code > 0
-            && !property_exists($envelope, 'result')
-            ? TelegramApiFailureReason::RESPONSE_NOT_CONFIRMED : TelegramApiFailureReason::INVALID_RESPONSE;
+        return $status >= 400 && $status <= 599 && $status === $envelope->error_code
+            ? $envelope : TelegramApiFailureReason::RESPONSE_NOT_CONFIRMED;
+    }
+
+    private function failureReason(stdClass $envelope): TelegramApiFailureReason
+    {
+        return match ($envelope->error_code) {
+            400 => TelegramApiFailureReason::REQUEST_REJECTED,
+            401 => TelegramApiFailureReason::AUTHENTICATION_REJECTED,
+            403 => TelegramApiFailureReason::ACCESS_DENIED,
+            404 => TelegramApiFailureReason::ENDPOINT_NOT_FOUND,
+            429 => TelegramApiFailureReason::RATE_LIMITED,
+            default => $envelope->error_code >= 500 && $envelope->error_code <= 599
+                ? TelegramApiFailureReason::SERVER_FAILURE : TelegramApiFailureReason::RESPONSE_NOT_CONFIRMED,
+        };
+    }
+
+    private function retryAfter(stdClass $envelope): ?int
+    {
+        $delay = $envelope->parameters->retry_after ?? null;
+
+        return is_int($delay) ? $delay : null;
+    }
+
+    private function messageFailure(stdClass $envelope): TelegramMessageSendResult
+    {
+        $reason = $this->failureReason($envelope);
+
+        return match ($reason) {
+            TelegramApiFailureReason::RATE_LIMITED => TelegramMessageSendResult::retryable($reason, $this->retryAfter($envelope)),
+            TelegramApiFailureReason::REQUEST_REJECTED,
+            TelegramApiFailureReason::AUTHENTICATION_REJECTED,
+            TelegramApiFailureReason::ACCESS_DENIED,
+            TelegramApiFailureReason::ENDPOINT_NOT_FOUND => TelegramMessageSendResult::permanent($reason),
+            default => TelegramMessageSendResult::unknown($reason),
+        };
+    }
+
+    private function callbackFailure(stdClass $envelope): TelegramCallbackAnswerResult
+    {
+        $reason = $this->failureReason($envelope);
+
+        return match ($reason) {
+            TelegramApiFailureReason::RATE_LIMITED => TelegramCallbackAnswerResult::retryable($reason, $this->retryAfter($envelope)),
+            TelegramApiFailureReason::REQUEST_REJECTED,
+            TelegramApiFailureReason::AUTHENTICATION_REJECTED,
+            TelegramApiFailureReason::ACCESS_DENIED,
+            TelegramApiFailureReason::ENDPOINT_NOT_FOUND => TelegramCallbackAnswerResult::permanent($reason),
+            default => TelegramCallbackAnswerResult::unknown($reason),
+        };
     }
 
     private function hasJsonHeaders(ResponseInterface $response): bool

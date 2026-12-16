@@ -10,4 +10,10 @@ enum TelegramApiFailureReason: string
     case INVALID_RESPONSE = 'invalid_response';
     case RESPONSE_NOT_CONFIRMED = 'response_not_confirmed';
     case TRANSPORT_FAILURE = 'transport_failure';
+    case RATE_LIMITED = 'rate_limited';
+    case REQUEST_REJECTED = 'request_rejected';
+    case AUTHENTICATION_REJECTED = 'authentication_rejected';
+    case ACCESS_DENIED = 'access_denied';
+    case ENDPOINT_NOT_FOUND = 'endpoint_not_found';
+    case SERVER_FAILURE = 'server_failure';
 }
