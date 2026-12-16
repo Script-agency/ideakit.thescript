@@ -26,16 +26,17 @@ use TypeError;
 
 final class TelegramBotApiAdapterTest extends Unit
 {
-    public function testSequentialMethodsUseOneCallEachAndReleaseOwnedBodies(): void
+    public function testSequentialOutcomesUseOneCallEachAndReleaseOwnedBodies(): void
     {
         $psr17 = new HttpFactory();
         $responses = [
-            $psr17->createResponse()->withHeader('Content-Type', 'application/json')->withBody($psr17->createStream('{"ok":true,"result":{"message_id":17,"chat":{"id":123}}}')),
+            $psr17->createResponse(429)->withHeader('Content-Type', 'application/json')->withBody($psr17->createStream('{"ok":false,"error_code":429,"parameters":{"retry_after":120}}')),
+            $psr17->createResponse(403)->withHeader('Content-Type', 'application/json')->withBody($psr17->createStream('{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}')),
             $psr17->createResponse()->withHeader('Content-Type', 'application/json')->withBody($psr17->createStream('{"ok":true,"result":true}')),
         ];
         $requests = [];
         $client = $this->createMock(ClientInterface::class);
-        $client->expects(self::exactly(2))->method('sendRequest')->willReturnCallback(
+        $client->expects(self::exactly(3))->method('sendRequest')->willReturnCallback(
             static function (RequestInterface $request) use (&$requests, $responses): ResponseInterface {
                 $requests[] = $request;
 
@@ -43,12 +44,19 @@ final class TelegramBotApiAdapterTest extends Unit
             },
         );
         $api = $this->adapter($client);
-        $message = $api->sendMessage(new SendTelegramMessage('test-bot', '123', 'private-marker'));
+        $limited = $api->sendMessage(new SendTelegramMessage('test-bot', '123', 'private-marker'));
+        $blocked = $api->sendMessage(new SendTelegramMessage('test-bot', '123', 'next-message'));
         $answer = $api->answerCallbackQuery(new AnswerTelegramCallback('test-bot', 'synthetic-callback'));
-        self::assertSame(TelegramApiOutcome::DELIVERED, $message->outcome);
-        self::assertSame(17, $message->messageId);
-        self::assertSame(TelegramApiOutcome::DELIVERED, $answer->outcome);
-        foreach ([$requests[0], $requests[1], $responses[0], $responses[1]] as $http) {
+        self::assertSame(['RETRYABLE', null, 'rate_limited', 120], [
+            $limited->outcome->value, $limited->messageId, $limited->reason?->value, $limited->retryAfterSeconds,
+        ]);
+        self::assertSame(['BLOCKED', null, 'bot_blocked', null], [
+            $blocked->outcome->value, $blocked->messageId, $blocked->reason?->value, $blocked->retryAfterSeconds,
+        ]);
+        self::assertSame(['DELIVERED', null, null], [
+            $answer->outcome->value, $answer->reason?->value, $answer->retryAfterSeconds,
+        ]);
+        foreach ([...$requests, ...$responses] as $http) {
             self::assertFalse($http->getBody()->isReadable(), 'owned_body_not_closed');
         }
     }

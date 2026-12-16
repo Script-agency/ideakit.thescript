@@ -16,4 +16,7 @@ enum TelegramApiFailureReason: string
     case ACCESS_DENIED = 'access_denied';
     case ENDPOINT_NOT_FOUND = 'endpoint_not_found';
     case SERVER_FAILURE = 'server_failure';
+    case BOT_BLOCKED = 'bot_blocked';
+    case USER_DEACTIVATED = 'user_deactivated';
+    case CALLBACK_EXPIRED_OR_INVALID = 'callback_expired_or_invalid';
 }

@@ -194,6 +194,72 @@ final class TelegramBotApiResponseDecoderTest extends Unit
         }
     }
 
+    /**
+     * @param array{string, string} $messageExpected
+     * @param array{string, string} $callbackExpected
+     * @dataProvider specialFailures
+     */
+    public function testSpecialFailureRequiresExactDescriptionAndMethod(
+        int $status,
+        int $errorCode,
+        string $description,
+        array $messageExpected,
+        array $callbackExpected,
+    ): void {
+        $json = json_encode([
+            'ok' => false, 'error_code' => $errorCode, 'description' => $description,
+            'extra' => 'private-marker', 'token' => 'synthetic-private-token',
+        ], JSON_THROW_ON_ERROR);
+        foreach ([false, true] as $callback) {
+            $response = $this->response($json, $status);
+            try {
+                $receipt = $callback
+                    ? $this->decoder()->answerCallbackQuery($response)
+                    : $this->decoder()->sendMessage($response, new SendTelegramMessage('test-bot', '123', 'text'));
+                self::assertSame($callback ? $callbackExpected : $messageExpected, [$receipt->outcome->value, $receipt->reason?->value]);
+                self::assertNull($receipt->retryAfterSeconds);
+                if ($receipt instanceof TelegramMessageSendResult) {
+                    self::assertNull($receipt->messageId);
+                }
+                $serialized = json_encode($receipt, JSON_THROW_ON_ERROR);
+                self::assertTrue(
+                    !str_contains($serialized, $description) && !str_contains($serialized, 'private-marker')
+                    && !str_contains($serialized, 'synthetic-private-token'),
+                    'unsafe_api_failure_result',
+                );
+            } finally {
+                $response->getBody()->close();
+            }
+        }
+    }
+
+    /** @return iterable<string, array{int, int, string, array{string, string}, array{string, string}}> */
+    public static function specialFailures(): iterable
+    {
+        $blocked = 'Forbidden: bot was blocked by the user';
+        $deactivated = 'Forbidden: user is deactivated';
+        $invalidCallback = 'Bad Request: query is too old and response timeout expired or query ID is invalid';
+        $denied = ['PERMANENT', 'access_denied'];
+        $rejected = ['PERMANENT', 'request_rejected'];
+        $authentication = ['PERMANENT', 'authentication_rejected'];
+        $unknown = ['UNKNOWN', 'response_not_confirmed'];
+        yield 'blocked' => [403, 403, $blocked, ['BLOCKED', 'bot_blocked'], $denied];
+        yield 'deactivated' => [403, 403, $deactivated, ['PERMANENT', 'user_deactivated'], ['PERMANENT', 'user_deactivated']];
+        yield 'expired-callback' => [400, 400, $invalidCallback, $rejected, ['PERMANENT', 'callback_expired_or_invalid']];
+        foreach (['blocked' => $blocked, 'deactivated' => $deactivated, 'callback' => $invalidCallback] as $name => $description) {
+            $code = $name === 'callback' ? 400 : 403;
+            $expected = $code === 400 ? $rejected : $denied;
+            foreach ([strtolower($description), ' ' . $description, $description . ' private-marker'] as $index => $different) {
+                yield $name . '-different-' . $index => [$code, $code, $different, $expected, $expected];
+            }
+        }
+        yield 'blocked-text-with-400' => [400, 400, $blocked, $rejected, $rejected];
+        yield 'blocked-text-with-401' => [401, 401, $blocked, $authentication, $authentication];
+        yield 'blocked-text-with-mismatch' => [403, 401, $blocked, $unknown, $unknown];
+        yield 'deactivated-text-with-400' => [400, 400, $deactivated, $rejected, $rejected];
+        yield 'callback-text-with-403' => [403, 403, $invalidCallback, $denied, $denied];
+    }
+
     public function testHttpRetryAfterDoesNotReplaceVerifiedTelegramParameters(): void
     {
         foreach ([['not-json', TelegramApiOutcome::UNKNOWN, 'invalid_response'],

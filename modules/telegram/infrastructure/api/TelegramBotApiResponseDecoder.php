@@ -16,6 +16,12 @@ use stdClass;
 
 final class TelegramBotApiResponseDecoder
 {
+    private const FORBIDDEN_PREFIX = 'Forbidden: ';
+    private const BLOCKED_DESCRIPTION = self::FORBIDDEN_PREFIX . 'bot was blocked by the user';
+    private const DEACTIVATED_DESCRIPTION = self::FORBIDDEN_PREFIX . 'user is deactivated';
+    private const INVALID_CALLBACK_DESCRIPTION =
+        'Bad Request: query is too old and response timeout expired or query ID is invalid';
+
     /** @throws InvalidArgumentException */
     public function __construct(private readonly int $maxResponseBodyBytes)
     {
@@ -100,12 +106,19 @@ final class TelegramBotApiResponseDecoder
             ? $envelope : TelegramApiFailureReason::RESPONSE_NOT_CONFIRMED;
     }
 
-    private function failureReason(stdClass $envelope): TelegramApiFailureReason
+    private function failureReason(stdClass $envelope, bool $callback): TelegramApiFailureReason
     {
+        $description = $envelope->description ?? null;
+
         return match ($envelope->error_code) {
-            400 => TelegramApiFailureReason::REQUEST_REJECTED,
+            400 => $callback && $description === self::INVALID_CALLBACK_DESCRIPTION
+                ? TelegramApiFailureReason::CALLBACK_EXPIRED_OR_INVALID : TelegramApiFailureReason::REQUEST_REJECTED,
             401 => TelegramApiFailureReason::AUTHENTICATION_REJECTED,
-            403 => TelegramApiFailureReason::ACCESS_DENIED,
+            403 => match ($description) {
+                self::BLOCKED_DESCRIPTION => $callback ? TelegramApiFailureReason::ACCESS_DENIED : TelegramApiFailureReason::BOT_BLOCKED,
+                self::DEACTIVATED_DESCRIPTION => TelegramApiFailureReason::USER_DEACTIVATED,
+                default => TelegramApiFailureReason::ACCESS_DENIED,
+            },
             404 => TelegramApiFailureReason::ENDPOINT_NOT_FOUND,
             429 => TelegramApiFailureReason::RATE_LIMITED,
             default => $envelope->error_code >= 500 && $envelope->error_code <= 599
@@ -122,13 +135,15 @@ final class TelegramBotApiResponseDecoder
 
     private function messageFailure(stdClass $envelope): TelegramMessageSendResult
     {
-        $reason = $this->failureReason($envelope);
+        $reason = $this->failureReason($envelope, false);
 
         return match ($reason) {
             TelegramApiFailureReason::RATE_LIMITED => TelegramMessageSendResult::retryable($reason, $this->retryAfter($envelope)),
+            TelegramApiFailureReason::BOT_BLOCKED => TelegramMessageSendResult::blocked($reason),
             TelegramApiFailureReason::REQUEST_REJECTED,
             TelegramApiFailureReason::AUTHENTICATION_REJECTED,
             TelegramApiFailureReason::ACCESS_DENIED,
+            TelegramApiFailureReason::USER_DEACTIVATED,
             TelegramApiFailureReason::ENDPOINT_NOT_FOUND => TelegramMessageSendResult::permanent($reason),
             default => TelegramMessageSendResult::unknown($reason),
         };
@@ -136,13 +151,15 @@ final class TelegramBotApiResponseDecoder
 
     private function callbackFailure(stdClass $envelope): TelegramCallbackAnswerResult
     {
-        $reason = $this->failureReason($envelope);
+        $reason = $this->failureReason($envelope, true);
 
         return match ($reason) {
             TelegramApiFailureReason::RATE_LIMITED => TelegramCallbackAnswerResult::retryable($reason, $this->retryAfter($envelope)),
             TelegramApiFailureReason::REQUEST_REJECTED,
             TelegramApiFailureReason::AUTHENTICATION_REJECTED,
             TelegramApiFailureReason::ACCESS_DENIED,
+            TelegramApiFailureReason::USER_DEACTIVATED,
+            TelegramApiFailureReason::CALLBACK_EXPIRED_OR_INVALID,
             TelegramApiFailureReason::ENDPOINT_NOT_FOUND => TelegramCallbackAnswerResult::permanent($reason),
             default => TelegramCallbackAnswerResult::unknown($reason),
         };
