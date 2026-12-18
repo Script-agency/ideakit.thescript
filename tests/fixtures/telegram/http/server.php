@@ -7,6 +7,8 @@ namespace tests\fixtures\telegram\http;
 use RuntimeException;
 use Throwable;
 
+const CONNECTION_IO_FAILURE = 'local_http_fixture_io_failed';
+
 /** @param resource $connection */
 function sendBytes($connection, string $bytes): bool
 {
@@ -179,7 +181,7 @@ function serveConnection($connection, array &$stats, int $port): void
 }
 
 set_error_handler(static function (): never {
-    throw new RuntimeException('local_http_fixture_io_failed');
+    throw new RuntimeException(CONNECTION_IO_FAILURE);
 });
 
 $listener = null;
@@ -230,18 +232,23 @@ try {
             }
             ++$stats['connections'];
             try {
-                if ($tls) {
-                    try {
-                        if (!stream_socket_enable_crypto($connection, true, STREAM_CRYPTO_METHOD_TLS_SERVER)) {
-                            continue;
-                        }
-                    } catch (RuntimeException) {
-                        continue;
-                    }
+                if ($tls && !stream_socket_enable_crypto($connection, true, STREAM_CRYPTO_METHOD_TLS_SERVER)) {
+                    continue;
                 }
                 serveConnection($connection, $stats, $port);
+            } catch (RuntimeException $failure) {
+                // Разрыв после TLS-отказа завершает только текущее соединение.
+                if (!$tls || $failure->getMessage() !== CONNECTION_IO_FAILURE) {
+                    throw $failure;
+                }
             } finally {
-                fclose($connection);
+                try {
+                    fclose($connection);
+                } catch (RuntimeException $failure) {
+                    if (!$tls || $failure->getMessage() !== CONNECTION_IO_FAILURE) {
+                        throw $failure;
+                    }
+                }
             }
         }
     }

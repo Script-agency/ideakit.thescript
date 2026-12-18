@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace tests\integration\modules\telegram\infrastructure\http;
 
 use Codeception\Test\Unit;
+use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Psr7\HttpFactory;
 use modules\telegram\infrastructure\config\TelegramHttpConfig;
 use modules\telegram\infrastructure\http\TelegramHttpClientFactory;
@@ -216,8 +217,11 @@ final class TelegramHttpClientTest extends Unit
         try {
             $this->client()->sendRequest($this->request('/ok'));
             self::fail('tls_verification_failure_expected');
-        } catch (ClientExceptionInterface) {
-            self::assertSame(1, $this->server->snapshot()['requests']);
+        } catch (RequestException $failure) {
+            self::assertSame(CURLE_SSL_CACERT, $failure->getHandlerContext()['errno'] ?? null);
+            $stats = $this->server->snapshot();
+            self::assertSame(1, $stats['requests']);
+            self::assertSame(2, $stats['connections']);
         }
     }
 
