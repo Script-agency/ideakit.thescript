@@ -205,7 +205,9 @@ final class TelegramHttpRequestGuardTest extends Unit
             },
         ];
         if ($rewindFails) {
-            $operations['rewind'] = static fn (): never => throw new RuntimeException('synthetic-cleanup-secret');
+            $operations['rewind'] = static function (): never {
+                throw new RuntimeException('synthetic-cleanup-secret');
+            };
         }
         $stream = FnStream::decorate($body, $operations);
         try {
@@ -229,7 +231,9 @@ final class TelegramHttpRequestGuardTest extends Unit
     {
         $cause = new RuntimeException('synthetic-cleanup-secret');
         $stream = FnStream::decorate($this->factory->createStream('test'), [
-            'rewind' => static fn (): never => throw $cause,
+            'rewind' => static function () use ($cause): never {
+                throw $cause;
+            },
         ]);
         try {
             $this->guard->prepare($this->request()->withBody($stream));
