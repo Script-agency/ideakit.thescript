@@ -7,7 +7,9 @@
 атомарным inbox/outbox acceptor. Доменная модель сессии защищает переходы демонстрационного диалога,
 черновик и интерактивную ревизию. Для сессии подготовлены внутренний контракт хранения и строгий
 PostgreSQL mapper и репозиторий с ленивым web/console DI. Подключение сессии к обработке обновлений,
-production-обработка и отправка сообщений ещё не реализованы.
+production-обработка и исходящая доставка диалога ещё не подключены.
+Подготовлены ограниченный HTTP-клиент и типизированный адаптер двух операций Telegram Bot API;
+они не запускают обработку обновлений и не отправляют сообщения при загрузке приложения.
 
 ## Контракт содержимого карточек
 
@@ -141,6 +143,158 @@ docker compose run --rm --no-deps -e APP_ENV=test -e APP_DEBUG=false -e 'DB_DSN=
 
 Реального каталога, обработки нажатий и исходящей отправки здесь ещё нет.
 Подключение через DI не означает готовность пользовательского сценария.
+
+## HTTP-клиент для Bot API adapter
+
+[TelegramHttpClientFactory](../../../modules/telegram/infrastructure/http/TelegramHttpClientFactory.php)
+принадлежит Infrastructure Telegram и создаёт синхронный Guzzle/cURL-клиент с интерфейсом
+`Psr\Http\Client\ClientInterface`. PSR-7 запросы, ответы, потоки и HTTP-исключения остаются
+в Infrastructure; клиент не передаётся контроллерам, Domain или Application.
+
+Общий [config/telegram_http.php](../../../config/telegram_http.php) подключён из
+[config/container.php](../../../config/container.php) для web и console. Проверенные настройки,
+фабрика клиента и технические зависимости — ленивые singleton текущего контейнера:
+
+- `telegram.httpClient` — клиент с единственной операцией `sendRequest`;
+- `telegram.httpFactory` — PSR-17 фабрика запросов, ответов, URI и потоков;
+- `telegram.httpOrigin` — фиксированный production URI `https://api.telegram.org`.
+
+Глобальные PSR-интерфейсы не переопределяются. Регистрация и получение зависимостей не выполняют
+сетевых запросов, DNS или `getMe` и не требуют токена бота, webhook secret или ключей callback.
+Существующий обязательный `TELEGRAM_CONTENT_MODE=demo` сохраняется. Origin не читается из окружения;
+локальный сервер подставляется только доверенной тестовой композицией до создания транспорта.
+
+[TelegramHttpConfig::defaults()](../../../modules/telegram/infrastructure/config/TelegramHttpConfig.php)
+задаёт подключение 3000 мс, общий тайм-аут 10000 мс, защиту скорости ниже 1 байт/с в течение
+5 секунд и пределы тела запроса и ответа по 65 536 байт. Защита скорости не является отдельным
+точным тайм-аутом каждого чтения; общий предел не перезапускается при получении фрагментов.
+Новые переменные окружения для этих значений не добавлены.
+
+До сети проверяются фактические scheme/host/port, отсутствие user-info и соответствие `Host`.
+Допускается небольшое буферизованное тело `php://temp` или `php://memory`: читаемое, с известным
+размером, возможностью позиционирования и начальной позицией 0. Размер проверяется фактическим
+ограниченным чтением, не только по метаданным. Исходный поток остаётся у вызывающего кода;
+транспорт использует собственную копию и освобождает её после вызова.
+
+TLS verification включена; требуются cURL с HTTPS и системные CA. Redirects, cookies, автоматическая
+авторизация, неявный proxy, отладочное журналирование и автоматическая распаковка выключены.
+Передаётся `Accept-Encoding: identity`. Полные `2xx`, `3xx`, `4xx` и `5xx` возвращаются как
+стандартные HTTP-ответы без перехода по `Location`. Сжатое тело остаётся исходными ограниченными
+байтами с исходными заголовками; JSON и Telegram `ok` здесь не проверяются.
+
+[Ограничивающий поток](../../../modules/telegram/infrastructure/http/BoundedResponseStream.php)
+проверяет запись ответа во время получения, включая ответы без Content-Length и chunked.
+При превышении лимита или неполной передаче частичный ответ не возвращается как успешный.
+Для каждого вызова создаётся новый приёмный поток; полный ответ читается с начала,
+а возвращённым потоком владеет вызывающий код и закрывает его после использования.
+
+Клиент не повторяет попытку после статуса, тайм-аута или обрыва и не применяет `Retry-After`.
+В локальных cURL-тестах проверено отсутствие второго POST при потере ответа, в том числе после
+повторного использования клиента. Это не гарантия exactly-once внешнего сервиса: ошибка получения
+ответа не доказывает отсутствие эффекта. Повторы и разбор неоднозначного исхода принадлежат будущему
+сценарию доставки, не HTTP-обвязке.
+
+Сырые исключения Guzzle, request/response, handler context, trace и цепочки `previous` могут
+содержать чувствительные данные. Их нельзя передавать целиком в Application, журналы, error tracking,
+CLI или HTTP-ответ. Собственные ошибки содержат безопасные причины, но это не делает весь Throwable
+безопасной диагностикой. API adapter преобразует транспортный исход до пересечения Application-границы.
+
+Получение клиента не означает готовность пользовательского сценария. Реальные Telegram-запросы
+тесты не выполняют; обработчики доставки, повторы и reconciliation отсутствуют.
+
+## Типизированный Telegram Bot API
+
+Внутренний [ITelegramBotApi](../../../modules/telegram/application/port/ITelegramBotApi.php)
+предоставляет только `sendMessage(SendTelegramMessage)` и
+`answerCallbackQuery(AnswerTelegramCallback)`. Application получает неизменяемые команды
+и минимальные результаты, без PSR-7, Guzzle, Telegram JSON или исключений HTTP-клиента.
+
+[SendTelegramMessage](../../../modules/telegram/application/dto/SendTelegramMessage.php) принимает
+ключ бота, канонический ненулевой bigint chat ID строкой, подготовленный HTML и необязательный
+[TelegramReplyMarkup](../../../modules/telegram/application/dto/TelegramReplyMarkup.php).
+Последний сохраняет проверенный неизменяемый снимок результата клавиатуры.
+Текст рендерера и клавиатура передаются без повторного экранирования и двойного JSON-кодирования.
+[AnswerTelegramCallback](../../../modules/telegram/application/dto/AnswerTelegramCallback.php)
+принимает ключ бота, ID callback-запроса, необязательный обычный текст и `showAlert`;
+отсутствующий и пустой текст различаются.
+
+[TelegramBotApiAdapter](../../../modules/telegram/infrastructure/api/TelegramBotApiAdapter.php)
+использует существующий `telegram.httpClient`. Фабрика формирует один POST с JSON на фиксированный
+метод настроенного бота: `sendMessage` с `parse_mode=HTML` либо `answerCallbackQuery`
+с `cache_time=0`. Несовпадение bot key или превышение общего лимита JSON отклоняется до HTTP-вызова.
+Каждая операция делает не более одной попытки, не ждёт `retry_after` и закрывает собственные потоки.
+
+Подтверждение требует полного ограниченного JSON-ответа с допустимыми заголовками, статусом `2xx`
+и строгим `ok=true`. Для сообщения проверяются положительный целочисленный `message_id`
+и точное совпадение целочисленного `chat.id`; для callback — строгое `result=true`.
+Текст ответа, профиль, `description` и другие поля провайдера не возвращаются в Application.
+
+[TelegramMessageSendResult](../../../modules/telegram/application/dto/TelegramMessageSendResult.php)
+содержит outcome, nullable message ID, закрытую причину и nullable задержку;
+[TelegramCallbackAnswerResult](../../../modules/telegram/application/dto/TelegramCallbackAnswerResult.php)
+не содержит message ID и не допускает `BLOCKED`.
+`DELIVERED` подтверждает только API-операцию, а не прочтение пользователем, переход сессии,
+показ идеи или создание заявки. Оно не меняет смысл `outbox_messages.DELIVERED` у Platform.
+
+Классификация выполняется после проверки заголовков, полного ограниченного тела, JSON и структуры.
+Подтверждённый отказ требует `ok=false`, положительного целочисленного `error_code`, отсутствия
+`result` и точного совпадения HTTP status с `error_code` в диапазоне `400..599`.
+
+| Наблюдаемый исход | `sendMessage` | `answerCallbackQuery` |
+|---|---|---|
+| Строго подтверждённый успех | `DELIVERED`, message ID | `DELIVERED` |
+| Доказанный локальный отказ до клиента | `PERMANENT / local_request_rejected` | То же |
+| Подтверждённый `429` | `RETRYABLE / rate_limited` | То же |
+| Обычный подтверждённый `400` | `PERMANENT / request_rejected` | То же |
+| `400`, точный известный отказ о просроченном/неверном callback | `PERMANENT / request_rejected` | `PERMANENT / callback_expired_or_invalid` |
+| Подтверждённый `401` | `PERMANENT / authentication_rejected` | То же |
+| `403`, точный известный отказ о блокировке бота | `BLOCKED / bot_blocked` | `PERMANENT / access_denied` |
+| `403`, точный известный отказ о деактивации получателя | `PERMANENT / user_deactivated` | То же |
+| Остальной подтверждённый `403` | `PERMANENT / access_denied` | То же |
+| Подтверждённый `404` | `PERMANENT / endpoint_not_found` | То же |
+| Подтверждённый отказ `500..599` | `UNKNOWN / server_failure` | То же |
+| Другой допустимый код либо противоречие HTTP/JSON | `UNKNOWN / response_not_confirmed` | То же |
+| Неверные заголовки, JSON, типы или структура; повреждённое тело | `UNKNOWN / invalid_response` | То же |
+| Исключение PSR-18 клиента, включая timeout и потерю ответа | `UNKNOWN / transport_failure` | То же |
+
+Структурная ошибка имеет приоритет перед противоречием HTTP/JSON. Специальные причины требуют
+точного совпадения известного текста из [публичной реализации Bot API](https://github.com/tdlib/telegram-bot-api/blob/master/telegram-bot-api/Client.cpp),
+без изменения регистра, обрезки или поиска подстроки. Неизвестный `403` не означает блокировку,
+а деактивация не подменяется блокировкой. Адаптер не меняет профиль; callback никогда не возвращает `BLOCKED`.
+
+`retryAfterSeconds` берётся только из проверенного JSON `parameters.retry_after` подтверждённого `429`.
+По [контракту Telegram](https://core.telegram.org/bots/api#responseparameters) это задержка в секундах.
+Отсутствующее поле или пустой объект `parameters` дают `null`; присутствующее поле принимается только
+как нативный `int > 0`, вплоть до `PHP_INT_MAX`, без уменьшения. При наличии `parameters` должен быть объектом.
+Неверный тип, ноль, отрицательное значение, переполнение или `retry_after` у другого кода дают
+`UNKNOWN / invalid_response`. HTTP-заголовок `Retry-After` не заменяет Telegram JSON.
+
+`RETRYABLE` позволяет будущему владельцу доставки запланировать попытку, но адаптер не ждёт,
+не вычисляет время следующей попытки и не повторяет запрос. `PERMANENT` обозначает постоянный отказ,
+`BLOCKED` — отдельный подтверждённый отказ отправки сообщения. `UNKNOWN`, включая серверный сбой,
+timeout и `ConnectException`, не доказывает отсутствие внешнего эффекта и не разрешает слепой повтор.
+Программные ошибки не маскируются как транспортные. Исходящий worker и пользовательский диалог не подключены.
+Полные Throwable, их `previous` и trace, токен, URI запроса, сообщения и callback нельзя
+передавать в журналы, error tracking, CLI или HTTP-ответы.
+
+### Настройки и ленивое подключение
+
+Общий [config/telegram_api.php](../../../config/telegram_api.php) подключён из
+[config/container.php](../../../config/container.php) для web и console.
+Конфигурация, фабрика запросов, декодер и адаптер — ленивые singleton текущего контейнера;
+порт возвращает тот же экземпляр адаптера. Глобальные PSR-привязки не заменяются.
+
+`TELEGRAM_BOT_KEY` и `TELEGRAM_BOT_TOKEN` нужны только при получении API-зависимостей.
+Токен проверяется по форме и пределу 512 байт, не запросом к Telegram. Значения не обрезаются
+и не подставляются автоматически. Присутствующий ключ в `$_ENV` имеет приоритет перед `getenv`,
+включая явные `null` и пустую строку. Неверная конфигурация даёт только
+`invalid_telegram_bot_api_config`; webhook secret и callback-ключи её не заменяют.
+
+Обычная загрузка приложения, источник карточек, рендерер и HTTP-клиент не требуют токена бота.
+Создание адаптера также не выполняет запросов, DNS, `getMe`, DB-операций или изменений сессии.
+Для изменения уже прочитанных настроек нужен новый контейнер или перезапуск процесса.
+Compose передаёт обе настройки без значений по умолчанию и без требования секрета для `config`/остановки.
+Наличие адаптера не подключает production-обработчик, исходящий worker, повторы или диалог.
 
 ## Доменная сессия
 
@@ -392,6 +546,49 @@ vendor/bin/codecept run integration tests/integration/config/TelegramContentCont
 Это команды внутри PHP-контейнера с явно переданным тестовым окружением. Первый набор проверяет
 строгий разбор режима; второй — настоящую web/console-сборку без внешнего I/O, ленивую подпись,
 подключение текущего и предыдущего ключей и безопасные отказы конфигурации.
+
+HTTP-обвязка проверяется в том же свежем образе и явном тестовом окружении:
+
+```bash
+vendor/bin/codecept run unit tests/unit/modules/telegram/infrastructure/config/TelegramHttpConfigTest.php --no-colors
+vendor/bin/codecept run unit tests/unit/modules/telegram/infrastructure/http --no-colors
+vendor/bin/codecept run integration tests/integration/modules/telegram/infrastructure/http/TelegramHttpClientTest.php --no-colors
+vendor/bin/codecept run integration tests/integration/config/TelegramHttpContainerBindingsTest.php --no-colors
+vendor/bin/codecept run unit tests/unit/modules/telegram/TelegramArchitectureTest.php --no-colors
+```
+
+Сетевой набор использует только отдельный loopback-сервер с динамическим портом: проверяет
+лимиты, тайм-ауты, TLS-отказ на недоверенном сертификате, обрывы, отсутствие повторного POST
+и утечки диагностических маркеров. DI-набор запускает реальные web/console-приложения в отдельных
+процессах без ключей и проверяет singleton, чужие привязки и нулевые счётчики соединений и запросов.
+Архитектурный gate запрещает HTTP-типы в Domain/Application и зависимости HTTP-обвязки от Yii,
+БД и чужих модулей. Полный regression требует изолированных PostgreSQL/RabbitMQ, хотя сами
+новые HTTP-тесты не используют их данные.
+
+Bot API проверяется в том же явном тестовом окружении с пустыми `TELEGRAM_BOT_KEY`,
+`TELEGRAM_BOT_TOKEN`, webhook secret и callback-ключами на внешнем контейнерном запуске.
+DI-процессы и локальный сетевой сценарий получают собственные синтетические настройки:
+
+```bash
+vendor/bin/codecept run unit tests/unit/modules/telegram/application/TelegramBotApiContractTest.php --no-colors
+vendor/bin/codecept run unit tests/unit/modules/telegram/infrastructure/config/TelegramBotApiConfigTest.php --no-colors
+vendor/bin/codecept run unit tests/unit/modules/telegram/infrastructure/api --no-colors
+vendor/bin/codecept run integration tests/integration/modules/telegram/infrastructure/api/TelegramBotApiAdapterTest.php --no-colors
+vendor/bin/codecept run integration tests/integration/config/TelegramApiContainerBindingsTest.php --no-colors
+```
+
+Unit-наборы проверяют входные ограничения, отображение JSON, строгое подтверждение, матрицу отказов,
+типы и границы `retry_after`, безопасные минимальные результаты и освобождение потоков.
+Реальная цепочка adapter → Guzzle/cURL → loopback-сервер проверяет обе операции,
+классификацию ограничения частоты, блокировки, деактивации, недействительного callback и серверного сбоя,
+а также повреждённый ответ и потерю ответа. Каждый отказный сценарий подтверждает один принятый POST
+без второй отправки, в том числе при `429` и `500`.
+Для обоих API-методов отдельно проверяется тайм-аут через тот же Guzzle/cURL и локальный сервер:
+после принятого POST незавершённый ответ даёт `UNKNOWN / transport_failure`, без задержки повторения
+и второго POST. Ограниченные тестовые тайм-ауты проверяются без обращения к Telegram;
+создание сервера и наблюдение запросов не входят в измеряемый API-вызов.
+Web/console-набор подтверждает ленивость, безопасный отказ без токена, приоритет настроек,
+срок жизни singleton и отсутствие сетевого/DB I/O при сборке. Реальные токены и Telegram не используются.
 
 [Domain-тесты](../../../tests/unit/modules/telegram/domain) проверяют создание, восстановление,
 переходы, отказы, границы TTL и ревизии. [Архитектурный тест](../../../tests/unit/modules/telegram/TelegramArchitectureTest.php)

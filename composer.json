@@ -25,7 +25,13 @@
         "firebase/php-jwt": "^7.1",
         "ramsey/uuid": "^4.9",
         "php-amqplib/php-amqplib": "~3.7.4",
-        "psr/log": "^3.0.2"
+        "psr/log": "^3.0.2",
+        "ext-curl": "*",
+        "guzzlehttp/guzzle": "^7.18",
+        "guzzlehttp/psr7": "^2.13.7",
+        "psr/http-client": "^1.0",
+        "psr/http-factory": "^1.1",
+        "psr/http-message": "^2.0"
     },
     "require-dev": {
         "yiisoft/yii2-debug": "~2.1.0",

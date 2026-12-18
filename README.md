@@ -86,6 +86,7 @@ IDEAKIT разработан как закрытое программное об
 ### Требования к окружению
 
 - PHP 8.1 или выше
+- Расширение PHP `curl` с поддержкой HTTPS и доступное системное хранилище CA-сертификатов
 - PostgreSQL 17.10
 - Redis 8.2.8
 - RabbitMQ 4.3.4
@@ -111,6 +112,10 @@ PowerShell — `$env:TELEGRAM_CONTENT_MODE = 'demo'`.
 Для формирования подписанных inline-кнопок отдельно задаётся `TELEGRAM_CALLBACK_CURRENT_KEY`;
 `TELEGRAM_CALLBACK_PREVIOUS_KEY` необязателен. Пустые значения ключей в `.env.example`
 не подтверждают готовность подписи. Обработка нажатий и отправка сообщений ещё не подключены.
+
+Для получения типизированного адаптера Telegram Bot API отдельно нужны `TELEGRAM_BOT_KEY` и
+`TELEGRAM_BOT_TOKEN`; обычная загрузка приложения и тесты не требуют реального токена.
+Настройки и ограничения — в [README Telegram](./docs/modules/telegram-bot/README.md#типизированный-telegram-bot-api).
 
 ```bash
 # 1. Клонировать репозиторий

@@ -551,3 +551,9 @@ $container->setSingleton(JwtMiddleware::class, function () use ($container) {
 
 $configureTelegramContent = require __DIR__ . '/telegram_content.php';
 $configureTelegramContent($container);
+
+$configureTelegramHttp = require __DIR__ . '/telegram_http.php';
+$configureTelegramHttp($container);
+
+$configureTelegramApi = require __DIR__ . '/telegram_api.php';
+$configureTelegramApi($container);
